@@ -53,6 +53,7 @@ const COLLECTION_INTERCAMBIOS = "motopartes_pirueta_intercambios";
 const COLLECTION_GASTOS = "motopartes_pirueta_gastos";
 const COLLECTION_CONFIG = "motopartes_pirueta_configuracion";
 const COLLECTION_AUDITORIA = "motopartes_pirueta_auditoria";
+const COLLECTION_DANADOS = "motopartes_pirueta_danados";
 
 // --- CONSTANTES Y UTILIDADES ---
 const METODOS_PAGO = ["Efectivo", "Divisas", "Pago movil", "Transferencia"];
@@ -414,6 +415,8 @@ export function FinancialDashboard(props: any) {
   // Gastos del negocio
   const [gastos, setGastos] = useState<any[]>([]);
   const [filtroGastos, setFiltroGastos] = useState("dia");
+  const [mesGasto, setMesGasto] = useState<number>(() => new Date().getMonth());
+  const [anioGasto, setAnioGasto] = useState<number>(() => new Date().getFullYear());
   const [modalGastoOpen, setModalGastoOpen] = useState(false);
   const [gastoEditId, setGastoEditId] = useState<string | null>(null);
   const [gastoConcepto, setGastoConcepto] = useState("");
@@ -441,6 +444,13 @@ export function FinancialDashboard(props: any) {
   // Buscador del producto nuevo en un cambio
   const [busquedaCambio, setBusquedaCambio] = useState("");
   const [comisionDevolucion, setComisionDevolucion] = useState("");
+  const [comisionDevolucionBs, setComisionDevolucionBs] = useState("");
+
+  // Productos dañados
+  const [danados, setDanados] = useState<any[]>([]);
+  const [busquedaDanados, setBusquedaDanados] = useState("");
+  const [marcandoDanadoId, setMarcandoDanadoId] = useState<string | null>(null);
+  const [devolviendoDanadoId, setDevolviendoDanadoId] = useState<string | null>(null);
 
   // Estados para Editar venta
   const [editVentaId, setEditVentaId] = useState<string | null>(null);
@@ -602,6 +612,12 @@ export function FinancialDashboard(props: any) {
       setGastos(lista);
     });
 
+    const unsubDanados = onSnapshot(collection(db, COLLECTION_DANADOS), (snapshot) => {
+      const lista = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+      lista.sort((a: any, b: any) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime());
+      setDanados(lista);
+    });
+
     const unsubAuditoria = onSnapshot(collection(db, COLLECTION_AUDITORIA), (snapshot) => {
       const lista = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
       lista.sort((a: any, b: any) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime());
@@ -644,6 +660,7 @@ export function FinancialDashboard(props: any) {
       unsubDev();
       unsubInter();
       unsubGastos();
+      unsubDanados();
       unsubAuditoria();
       unsubTasa();
       unsubDivisa();
@@ -921,6 +938,66 @@ Después: ${datosProd.nombre} (${datosProd.codigo}) · Stock: ${datosProd.cantid
       );
     } catch (e: any) {
       console.error("Error eliminando:", e);
+    }
+  };
+
+  const marcarProductoDanadoIndividual = async (prod: any) => {
+    if (!prod || marcandoDanadoId) return;
+    if ((Number(prod.cantidad) || 0) <= 0) return;
+    setMarcandoDanadoId(prod.id);
+    try {
+      const fecha = new Date().toISOString();
+      const batch = writeBatch(db);
+      batch.update(doc(db, COLLECTION_INVENTARIO, prod.id), {
+        cantidad: increment(-1)
+      });
+      batch.set(doc(collection(db, COLLECTION_DANADOS)), {
+        fecha,
+        productoId: prod.id,
+        codigo: prod.codigo || "",
+        nombre: prod.nombre || "Sin nombre",
+        cantidad: 1,
+        pCompra: Number(prod.pCompra) || 0
+      });
+      await batch.commit();
+    } catch (error) {
+      console.error("Error marcando producto como dañado:", error);
+    } finally {
+      setMarcandoDanadoId(null);
+    }
+  };
+
+  const devolverDanadoAInventario = async (danadoItem: any) => {
+    if (!danadoItem || devolviendoDanadoId) return;
+    setDevolviendoDanadoId(danadoItem.id);
+    try {
+      const qtyToRestore = Number(danadoItem.cantidad) || 1;
+      const batch = writeBatch(db);
+      const prodExistente = products.find((p) => p.id === danadoItem.productoId);
+      if (prodExistente) {
+        batch.update(doc(db, COLLECTION_INVENTARIO, prodExistente.id), {
+          cantidad: increment(qtyToRestore)
+        });
+      } else {
+        batch.set(doc(collection(db, COLLECTION_INVENTARIO)), {
+          codigo: danadoItem.codigo || `MP-${Math.floor(Math.random() * 900 + 100)}`,
+          nombre: danadoItem.nombre || "Sin nombre",
+          cantidad: qtyToRestore,
+          pCompra: Number(danadoItem.pCompra) || 0
+        });
+      }
+      batch.delete(doc(db, COLLECTION_DANADOS, danadoItem.id));
+      await batch.commit();
+      await registrarAuditoria(
+        "Editado",
+        "Inventario",
+        `Producto dañado devuelto al inventario: ${danadoItem.nombre} (${danadoItem.codigo || "N/A"})`,
+        `Devuelto al stock: ${qtyToRestore} un. · Costo: $${(Number(danadoItem.pCompra) || 0).toFixed(2)}`
+      );
+    } catch (error) {
+      console.error("Error devolviendo producto dañado a inventario:", error);
+    } finally {
+      setDevolviendoDanadoId(null);
     }
   };
 
@@ -1582,9 +1659,20 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
   const esVentaPendienteDev = !!(ventaDev && ventaDev.pendiente);
   // Si el cliente debe pagar y la venta ya era pendiente, simplemente aumenta lo que debe (no se cobra ahora)
   const liquidaAhora = !!calcDev && (saldoDev < -TOLERANCIA || (saldoDev > TOLERANCIA && !esVentaPendienteDev));
-  // Monto sugerido a entregar/cobrar
-  const liqObjetivoDolares = liquidaAhora ? Math.abs(saldoDev) : 0;
-  const liqObjetivoBs = liqObjetivoDolares * tasaBcvSegura;
+  // Comisión en BS aplicada al reembolso/devolución (se descuenta del monto restante a entregar al cliente)
+  const comisionDevBsNum = saldoDev < -TOLERANCIA ? redondear(Math.max(0, parseFloat(comisionDevolucionBs) || 0)) : 0;
+  const comisionDevDolaresNum = redondear(comisionDevBsNum / tasaBcvSegura);
+  const reembolsoBrutoDolares = saldoDev < -TOLERANCIA ? Math.abs(saldoDev) : 0;
+  const reembolsoBrutoBs = reembolsoBrutoDolares * tasaBcvSegura;
+  const restanteReembolsoBs = saldoDev < -TOLERANCIA ? Math.max(0, redondear(reembolsoBrutoBs - comisionDevBsNum)) : 0;
+  const restanteReembolsoDolares = saldoDev < -TOLERANCIA ? redondear(restanteReembolsoBs / tasaBcvSegura) : 0;
+  // Monto sugerido a entregar/cobrar (en reembolsos se descuenta la comisión en BS)
+  const liqObjetivoDolares = liquidaAhora
+    ? (saldoDev < -TOLERANCIA ? restanteReembolsoDolares : Math.abs(saldoDev))
+    : 0;
+  const liqObjetivoBs = liquidaAhora
+    ? (saldoDev < -TOLERANCIA ? restanteReembolsoBs : Math.abs(saldoDev) * tasaBcvSegura)
+    : 0;
   // Pagos de la liquidación (uno o varios métodos). Con un solo método y sin monto escrito, se usa el sugerido.
   const pagosLiqPrev: any[] = liquidaAhora
     ? formLiq.metodos
@@ -1607,6 +1695,7 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
   const liqDolares = sumaDolares(pagosLiqPrev);
   // Equivalente en BS de lo entregado/cobrado (los BS tal cual, las divisas a tasa BCV)
   const liqBs = pagosLiqPrev.reduce((a, p) => a + (p.metodo === "Divisas" ? p.montoDolares * tasaBcvSegura : p.monto), 0);
+  const liqBsConComision = saldoDev < -TOLERANCIA ? redondear(liqBs + comisionDevBsNum) : redondear(liqBs);
 
   const validarDevolucion = (): string | null => {
     if (!ventaDev) return "Selecciona la venta.";
@@ -1617,10 +1706,15 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
       if (sinStock) return `No hay suficiente stock de ${products.find((p) => p.id === sinStock)?.nombre || "un producto nuevo"}.`;
     }
     if (liquidaAhora) {
+      if (saldoDev < -TOLERANCIA && comisionDevBsNum > reembolsoBrutoBs + 0.01) {
+        return `La comisión (${fmtBs(comisionDevBsNum)} BS) no puede superar el reembolso (${fmtBs(reembolsoBrutoBs)} BS).`;
+      }
       if (pagosLiqPrev.length === 0) return saldoDev < 0 ? "Indica el monto a entregar al cliente." : "Indica el monto que paga el cliente.";
       if (pagosLiqPrev.some((p) => necesitaReferencia(p.metodo) && p.referencia.length !== 4)) return "Ingresa los 4 últimos dígitos de la referencia.";
       if (saldoDev > 0 && liqDolares < saldoDev - TOLERANCIA) return `El cliente debe pagar ${fmtDolaresYBs(saldoDev)}.`;
-      if (saldoDev < 0 && liqDolares > -saldoDev + TOLERANCIA) return `No puedes entregar más de ${fmtDolaresYBs(-saldoDev)}.`;
+      if (saldoDev < 0 && liqBsConComision > reembolsoBrutoBs + 0.5) {
+        return `El reembolso más comisión (${fmtBs(liqBsConComision)} BS) supera el total a devolver (${fmtBs(reembolsoBrutoBs)} BS).`;
+      }
     }
     return null;
   };
@@ -1636,6 +1730,7 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
     formLiq.reset();
     setBusquedaCambio("");
     setComisionDevolucion("");
+    setComisionDevolucionBs("");
   };
 
   const alternarItemDev = (idx: number) => {
@@ -1757,6 +1852,11 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
           ? (ventaAnulada ? `Devolución de ${txt(itemsDevueltos)} (venta devuelta por completo)` : `Devolución parcial de ${txt(itemsDevueltos)}`)
           : `Cambio de [${txt(itemsDevueltos)}] por [${txt(itemsNuevosReg)}]`;
 
+      const reembolsoEntregadoBs = liquidacion && liquidacion.sentido === "entregar" ? redondear(liquidacion.montoBs) : 0;
+      const reembolsoEntregadoDolares = liquidacion && liquidacion.sentido === "entregar" ? redondear(liquidacion.montoDolares) : 0;
+      const comisionGuardadaBs = liquidacion && liquidacion.sentido === "entregar" ? comisionDevBsNum : 0;
+      const comisionGuardadaDolares = liquidacion && liquidacion.sentido === "entregar" ? comisionDevDolaresNum : 0;
+
       batch.set(doc(collection(db, COLLECTION_DEVOLUCIONES)), {
         fecha,
         ventaId: ventaDev.id,
@@ -1770,12 +1870,22 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
         itemsNuevos: itemsNuevosReg,
         diferenciaDolares: saldoDev,
         liquidacion,
-        montoReembolsoBs: liquidacion && liquidacion.sentido === "entregar" ? liquidacion.montoBs : 0,
-        comision: comisionDevolucion || "Sin comisión"
+        montoReembolsoBrutoBs: liquidacion && liquidacion.sentido === "entregar" ? redondear(reembolsoBrutoBs) : 0,
+        comisionBs: comisionGuardadaBs,
+        comisionDolares: comisionGuardadaDolares,
+        montoReembolsoBs: reembolsoEntregadoBs,
+        montoReembolsoDolares: reembolsoEntregadoDolares,
+        comision: comisionGuardadaBs > 0 ? `${fmtBs(comisionGuardadaBs)} BS` : (comisionDevolucion || "Sin comisión"),
+        notaComision: comisionDevolucion.trim()
       });
 
       if (liquidaAhora && pagosLiqPrev.length > 0) {
-        const deltaCajaDev = datosCaja(sumarPorMetodo(pagos.slice(pagos.length - pagosLiqPrev.length)));
+        const mapaCajaDev = sumarPorMetodo(pagos.slice(pagos.length - pagosLiqPrev.length));
+        if (liquidacion && liquidacion.sentido === "entregar" && comisionGuardadaBs > 0) {
+          const metodoComDev = pagosLiqPrev.find((p) => p.metodo !== "Divisas")?.metodo || "Pago movil";
+          mapaCajaDev[metodoComDev] = (mapaCajaDev[metodoComDev] || 0) - comisionGuardadaBs;
+        }
+        const deltaCajaDev = datosCaja(mapaCajaDev);
         if (Object.keys(deltaCajaDev).length > 0) batch.set(refCaja, deltaCajaDev, { merge: true });
       }
       await batch.commit();
@@ -2246,7 +2356,8 @@ Después: Recibí ${textoPagosLista(recibidosPrev)} / Di ${textoPagosLista(entre
       unaSemanaAtras.setDate(ahora.getDate() - 7);
       return f >= unaSemanaAtras;
     }
-    if (filtro === "mes") return f.getMonth() === ahora.getMonth() && f.getFullYear() === ahora.getFullYear();
+    if (filtro === "mes") return f.getMonth() === mesGasto && f.getFullYear() === anioGasto;
+    if (filtro === "anual") return f.getFullYear() === anioGasto;
     return true;
   };
 
@@ -2522,6 +2633,7 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
     const horaOFecha = (iso: string) => filtroVentas === "dia" ? new Date(iso).toLocaleTimeString() : new Date(iso).toLocaleString();
 
     const totalDevueltoBs = devPeriodo.reduce((acc, d) => acc + (d.montoReembolsoBs || 0), 0);
+    const totalComisionDevBs = devPeriodo.reduce((acc, d) => acc + (Number(d.comisionBs) || 0), 0);
     const totalDevueltoDolar = totalDevueltoBs / tasaBcvSegura;
 
     const ventanaReporte = window.open("", "_blank");
@@ -2861,6 +2973,15 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
               <Package className="w-5 h-5" />
               Inventario
             </button>
+            <button onClick={() => setCurrentSection("danados")} className={navClase("danados")}>
+              <AlertTriangle className="w-5 h-5" />
+              Productos dañados
+              {danados.length > 0 && (
+                <span className="ml-auto text-[10px] font-black bg-red-100 text-red-800 px-2 py-0.5 rounded-full">
+                  {danados.length}
+                </span>
+              )}
+            </button>
             <button onClick={() => setCurrentSection("auditoria")} className={navClase("auditoria")}>
               <FileText className="w-5 h-5" />
               Auditoría
@@ -2897,6 +3018,7 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
                 {currentSection === "intercambios" && "Intercambio Interno"}
                 {currentSection === "gastos" && "Gastos del Negocio"}
                 {currentSection === "inventario" && "Módulo de Inventario"}
+                {currentSection === "danados" && "Productos Dañados"}
                 {currentSection === "auditoria" && "Bitácora de Auditoría"}
               </h2>
               <p className="text-emerald-100 text-sm mt-1">
@@ -3441,7 +3563,9 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
                               Reembolso: {dev.liquidacion ? totalLiquidacion(dev.liquidacion) : `${fmtBs(dev.montoReembolsoBs || 0)} BS`}
                             </p>
                           )}
-                          <p className="text-xs text-gray-500 font-medium">Comisión: {dev.comision || "N/A"}</p>
+                          <p className="text-xs text-gray-500 font-medium">
+                            Comisión: {(Number(dev.comisionBs) || 0) > 0 ? `${fmtBs(Number(dev.comisionBs))} BS` : (dev.comision || "Sin comisión")}
+                          </p>
                         </div>
                       </div>
                       <div className="text-xs space-y-1 text-gray-700">
@@ -3559,16 +3683,49 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
                   <p className="text-xs text-gray-500 mt-0.5">Anota lo que gastas (agua, artículos del baño, etc.). Se restan en el reporte de ventas.</p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-                  <div className="flex bg-gray-100 p-1 rounded-xl">
-                    {[["dia", "Día"], ["semana", "Semana"], ["mes", "Mes"]].map(([val, label]) => (
-                      <button
-                        key={val}
-                        onClick={() => setFiltroGastos(val)}
-                        className={cn("px-3 py-1.5 text-xs font-bold rounded-lg transition cursor-pointer", filtroGastos === val ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-900")}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex bg-gray-100 p-1 rounded-xl">
+                      {[["dia", "Día"], ["semana", "Semana"], ["mes", "Mes"], ["anual", "Año"]].map(([val, label]) => (
+                        <button
+                          key={val}
+                          onClick={() => setFiltroGastos(val)}
+                          className={cn("px-3 py-1.5 text-xs font-bold rounded-lg transition cursor-pointer", filtroGastos === val ? "bg-white text-gray-900 shadow-sm" : "text-gray-500 hover:text-gray-900")}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {filtroGastos === "mes" && (
+                      <select
+                        value={mesGasto}
+                        onChange={(e) => setMesGasto(Number(e.target.value))}
+                        className="px-3 py-1.5 text-xs font-bold rounded-xl border border-gray-200 bg-white text-gray-800 cursor-pointer"
                       >
-                        {label}
-                      </button>
-                    ))}
+                        {NOMBRES_MESES.map((nombre, idx) => (
+                          <option key={idx} value={idx}>{nombre}</option>
+                        ))}
+                      </select>
+                    )}
+                    {(filtroGastos === "mes" || filtroGastos === "anual") && (
+                      <select
+                        value={anioGasto}
+                        onChange={(e) => setAnioGasto(Number(e.target.value))}
+                        className="px-3 py-1.5 text-xs font-bold rounded-xl border border-gray-200 bg-white text-gray-800 cursor-pointer"
+                      >
+                        {Array.from(
+                          new Set([
+                            new Date().getFullYear(),
+                            new Date().getFullYear() - 1,
+                            new Date().getFullYear() - 2,
+                            ...gastos.map((g: any) => new Date(g.fecha).getFullYear()).filter((y: number) => !isNaN(y))
+                          ])
+                        )
+                          .sort((a, b) => b - a)
+                          .map((anio) => (
+                            <option key={anio} value={anio}>{anio}</option>
+                          ))}
+                      </select>
+                    )}
                   </div>
                   <Button onClick={abrirNuevoGasto} className="bg-rose-600 hover:bg-rose-700 text-white font-bold flex items-center gap-2 cursor-pointer">
                     <Plus className="w-4 h-4" /> Nuevo gasto
@@ -3579,7 +3736,7 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
               <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-sm flex flex-col sm:flex-row justify-between gap-3">
                 <div>
                   <p className="text-xs font-bold text-gray-400 uppercase tracking-wider">
-                    Total gastado ({filtroGastos === "dia" ? "hoy" : filtroGastos === "semana" ? "últimos 7 días" : "este mes"})
+                    Total gastado ({filtroGastos === "dia" ? "hoy" : filtroGastos === "semana" ? "últimos 7 días" : filtroGastos === "mes" ? `${NOMBRES_MESES[mesGasto]} ${anioGasto}` : `año ${anioGasto}`})
                   </p>
                   <p className="text-2xl font-black text-rose-600">${totalGastosFiltradosDolares.toFixed(2)} <span className="text-xs font-bold text-gray-500">equivalente</span></p>
                 </div>
@@ -3732,7 +3889,130 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
             </div>
           )}
 
-          {currentSection === "auditoria" && (
+                    {currentSection === "danados" && (
+            <div className="space-y-6">
+              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center bg-white rounded-2xl border border-gray-200 p-6 shadow-sm gap-4">
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">Productos Dañados</h3>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Busca un producto y márcalo como dañado uno por uno (se descuenta 1 unidad del inventario). También puedes devolverlo al inventario si fue un error.
+                  </p>
+                </div>
+                <div className="px-4 py-2 rounded-xl bg-red-50 border border-red-200 text-xs font-black text-red-700">
+                  Registros dañados: {danados.length}
+                </div>
+              </div>
+
+              <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-sm space-y-3">
+                <label className="block text-xs font-bold text-gray-500 uppercase">
+                  Buscar producto en inventario para marcar como dañado (selección individual, 1 unidad)
+                </label>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-gray-400 absolute left-3 top-3.5" />
+                  <input
+                    type="text"
+                    value={busquedaDanados}
+                    onChange={(e) => setBusquedaDanados(e.target.value)}
+                    placeholder="Escribe el nombre o código del producto dañado..."
+                    className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-gray-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-red-500 bg-gray-50/50"
+                  />
+                </div>
+
+                {busquedaDanados.trim() !== "" && (
+                  <div className="mt-2 bg-white border border-gray-200 rounded-xl shadow-md max-h-60 overflow-y-auto divide-y divide-gray-100">
+                    {products
+                      .filter(
+                        (p: any) =>
+                          (p.nombre || "").toLowerCase().includes(busquedaDanados.toLowerCase()) ||
+                          (p.codigo || "").toLowerCase().includes(busquedaDanados.toLowerCase())
+                      )
+                      .sort((a: any, b: any) => (a.nombre || "").localeCompare(b.nombre || "", "es", { sensitivity: "base" }))
+                      .map((prod: any) => {
+                        const sinStock = (Number(prod.cantidad) || 0) <= 0;
+                        return (
+                          <div key={prod.id} className="p-3 flex justify-between items-center hover:bg-gray-50 gap-3">
+                            <div>
+                              <p className="font-bold text-gray-900 text-sm">{prod.nombre}</p>
+                              <p className="text-xs font-mono font-bold text-gray-600">Código: {prod.codigo || "N/A"}</p>
+                              <p className="text-xs text-gray-500">
+                                Stock disponible: <span className={cn("font-bold", sinStock ? "text-red-600" : "text-emerald-700")}>{prod.cantidad} un.</span> · Costo: ${(Number(prod.pCompra) || 0).toFixed(2)}
+                              </p>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={() => marcarProductoDanadoIndividual(prod)}
+                              disabled={sinStock || marcandoDanadoId === prod.id}
+                              className="bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer shrink-0"
+                            >
+                              {marcandoDanadoId === prod.id ? "Moviendo..." : sinStock ? "Sin stock" : "Marcar dañado (1 un.)"}
+                            </Button>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white rounded-2xl border border-gray-200 shadow-sm overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-gray-50 border-b border-gray-200 text-xs font-black text-gray-600 uppercase tracking-wider">
+                        <th className="py-4 px-6">Fecha</th>
+                        <th className="py-4 px-6">Código</th>
+                        <th className="py-4 px-6">Producto</th>
+                        <th className="py-4 px-6 text-center">Cantidad</th>
+                        <th className="py-4 px-6 text-right">Costo ($)</th>
+                        <th className="py-4 px-6 text-center">Acción</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 text-sm">
+                      {danados.length > 0 ? (
+                        danados.map((item: any) => (
+                          <tr key={item.id} className="hover:bg-gray-50/80 transition">
+                            <td className="py-4 px-6 text-xs text-gray-500">
+                              {item.fecha ? new Date(item.fecha).toLocaleString() : "—"}
+                            </td>
+                            <td className="py-4 px-6 font-mono font-bold text-gray-700">{item.codigo || "N/A"}</td>
+                            <td className="py-4 px-6 font-bold text-gray-900">{item.nombre}</td>
+                            <td className="py-4 px-6 text-center">
+                              <span className="px-2.5 py-1 rounded-lg text-xs font-bold bg-red-50 text-red-700">
+                                {item.cantidad || 1} un.
+                              </span>
+                            </td>
+                            <td className="py-4 px-6 text-right font-medium text-gray-700">
+                              ${(Number(item.pCompra) || 0).toFixed(2)}
+                            </td>
+                            <td className="py-4 px-6 text-center">
+                              <button
+                                type="button"
+                                onClick={() => devolverDanadoAInventario(item)}
+                                disabled={devolviendoDanadoId === item.id}
+                                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition cursor-pointer inline-flex items-center gap-1.5"
+                                title="Devolver al inventario"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                                {devolviendoDanadoId === item.id ? "Devolviendo..." : "Devolver al inventario"}
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      ) : (
+                        <tr>
+                          <td colSpan={6} className="text-center py-12 text-gray-500">
+                            No hay productos registrados como dañados.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+{currentSection === "auditoria" && (
             <div className="space-y-6">
               <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                 <div>
@@ -4877,15 +5157,40 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
                     </div>
                   )}
 
-                  <div>
-                    <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Comisión / Nota</label>
-                    <input
-                      type="text"
-                      value={comisionDevolucion}
-                      onChange={(e) => setComisionDevolucion(e.target.value)}
-                      placeholder="Ej: 5% por reposición"
-                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-sm font-bold bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
-                    />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-gray-500 uppercase mb-1">
+                        Comisión de devolución (BS)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={comisionDevolucionBs}
+                        onChange={(e) => {
+                          setComisionDevolucionBs(e.target.value);
+                          formLiq.resetMontos();
+                        }}
+                        disabled={!(saldoDev < -TOLERANCIA)}
+                        placeholder="0.00"
+                        className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-sm font-bold bg-white focus:outline-none focus:ring-2 focus:ring-amber-500 disabled:bg-gray-100 disabled:text-gray-400"
+                      />
+                      {saldoDev < -TOLERANCIA && (
+                        <p className="text-[11px] text-amber-800 font-medium mt-1">
+                          Reembolso bruto: {fmtBs(reembolsoBrutoBs)} BS · Comisión: {fmtBs(comisionDevBsNum)} BS · Restante a entregar: <strong>{fmtBs(restanteReembolsoBs)} BS</strong> (${restanteReembolsoDolares.toFixed(2)})
+                        </p>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Nota (opcional)</label>
+                      <input
+                        type="text"
+                        value={comisionDevolucion}
+                        onChange={(e) => setComisionDevolucion(e.target.value)}
+                        placeholder="Ej: Pago móvil devuelto"
+                        className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-sm font-bold bg-white focus:outline-none focus:ring-2 focus:ring-amber-500"
+                      />
+                    </div>
                   </div>
                 </div>
               )}
