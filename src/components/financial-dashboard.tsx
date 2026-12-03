@@ -1641,9 +1641,10 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
     const { factorD, factorBs } = factoresVenta(ventaDev);
     const nuevoTotalDolares = redondear(itemsFinales.reduce((a: number, i: any) => a + i.pVenta * i.qty, 0) * factorD);
     const nuevoTotalBs = redondear(itemsFinales.reduce((a: number, i: any) => a + i.pFinalBs * i.qty, 0) * factorBs);
-    const pagadoPrevio = sumaDolares(obtenerPagosVenta(ventaDev));
-    // saldo > 0: el cliente debe pagar. saldo < 0: el negocio debe devolver dinero.
-    const saldo = redondear(nuevoTotalDolares - pagadoPrevio);
+    // La diferencia del cambio/devolución es exclusivamente la variación en el total de la venta:
+    // Si cambia un producto de $4.25 por otro de $4.25, nuevoTotalDolares === ventaDev.totalDolares y saldo === 0.
+    // Si la venta tenía una deuda pendiente previa, esa deuda (ventaDev.montoPendiente) se conserva aparte y no se suma como diferencia nueva.
+    const saldo = redondear(nuevoTotalDolares - redondear(ventaDev.totalDolares || 0));
     return {
       itemsFinales,
       itemsNuevos,
@@ -1816,12 +1817,14 @@ Después: ${etiquetaTipoPago(pagoActualizado.tipo)} · ${pagoActualizado.metodo}
         };
       }
 
-      // Estado de pendiente de la venta
+      // Estado de pendiente de la venta: se ajusta la deuda anterior con la diferencia neta del cambio/devolución
       let pendiente = !!ventaDev.pendiente;
-      let montoPendiente = ventaDev.montoPendiente || 0;
+      let montoPendiente = redondear(ventaDev.montoPendiente || 0);
       if (ventaDev.pendiente) {
-        if (saldoDev > TOLERANCIA) {
-          montoPendiente = saldoDev;
+        const deudaActualizada = redondear(montoPendiente + saldoDev);
+        if (deudaActualizada > TOLERANCIA) {
+          pendiente = true;
+          montoPendiente = deudaActualizada;
         } else {
           pendiente = false;
           montoPendiente = 0;
@@ -5110,13 +5113,16 @@ Después: ${datos.concepto} · $${datos.totalDolares.toFixed(2)} (${textoPagosLi
                           <p className="text-xs font-bold text-emerald-600">{fmtBs(saldoDev * tasaBcvSegura)} BS (tasa BCV)</p>
                         </div>
                       )}
-                      {saldoDev > TOLERANCIA && esVentaPendienteDev && (
-                        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200">
-                          <p className="text-[11px] font-black text-amber-700 uppercase">La venta quedará con este saldo pendiente</p>
-                          <p className="text-xl font-black text-amber-700">${saldoDev.toFixed(2)}</p>
-                          <p className="text-xs font-bold text-amber-600">{fmtBs(saldoDev * tasaBcvSegura)} BS (tasa BCV)</p>
-                        </div>
-                      )}
+                      {saldoDev > TOLERANCIA && esVentaPendienteDev && (() => {
+                        const nuevoSaldoPend = redondear((ventaDev?.montoPendiente || 0) + saldoDev);
+                        return (
+                          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200">
+                            <p className="text-[11px] font-black text-amber-700 uppercase">Diferencia del cambio (+${saldoDev.toFixed(2)}) · Nuevo saldo pendiente</p>
+                            <p className="text-xl font-black text-amber-700">${nuevoSaldoPend.toFixed(2)}</p>
+                            <p className="text-xs font-bold text-amber-600">{fmtBs(nuevoSaldoPend * tasaBcvSegura)} BS (tasa BCV)</p>
+                          </div>
+                        );
+                      })()}
                       {Math.abs(saldoDev) <= TOLERANCIA && (
                         <div className="p-3 rounded-xl bg-gray-100 border border-gray-200 text-xs font-bold text-gray-600">
                           {esVentaPendienteDev && (ventaDev?.montoPendiente || 0) > TOLERANCIA
